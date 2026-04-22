@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use glob::glob;
-use image::ImageReader;
+use image::{ImageReader, GenericImageView};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -14,6 +14,25 @@ use std::thread;
 use walkdir::WalkDir;
 use zip::{write::FileOptions, ZipWriter};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Webp,
+    Png,
+    Jpeg,
+}
+
+impl std::str::FromStr for OutputFormat {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "webp" => Ok(OutputFormat::Webp),
+            "png" => Ok(OutputFormat::Png),
+            "jpeg" | "jpg" => Ok(OutputFormat::Jpeg),
+            _ => Err(format!("Invalid format: {}. Supported: webp, png, jpeg", s)),
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(author, version, about = "Compress comic book files (CBR/CBZ/PDF/EPUB) with parallel processing", long_about = None)]
 struct Args {
@@ -21,15 +40,19 @@ struct Args {
     #[arg(value_name = "INPUT")]
     input: Option<PathBuf>,
 
-    /// WebP quality (1-100, default: 90)
+    /// Output format: webp, png, or jpeg
+    #[arg(long, default_value = "webp")]
+    format: OutputFormat,
+
+    /// Image quality for lossy formats (1-100)
     #[arg(short, long, default_value = "90")]
     quality: u8,
 
-    /// Target height for images (default: 1800)
+    /// Target height for images
     #[arg(short = 'H', long, default_value = "1800")]
     target_height: u32,
 
-    /// Maximum dimension for fallback (default: 1200)
+    /// Maximum dimension for fallback
     #[arg(short, long, default_value = "1200")]
     max_dimension: u32,
 
@@ -41,7 +64,7 @@ struct Args {
     #[arg(short, long)]
     glob_pattern: Option<String>,
 
-    /// Minimum compression savings required to keep compressed file (default: 5%)
+    /// Minimum compression savings required to keep compressed file
     #[arg(long, default_value = "5.0")]
     min_savings: f64,
 
@@ -52,6 +75,51 @@ struct Args {
     /// Skip image compression - keep original images, just convert format
     #[arg(short = 'S', long)]
     skip_compression: bool,
+
+    /// Split landscape/two-page images into two separate portrait pages
+    #[arg(long)]
+    split_landscape: bool,
+
+    /// Output directory for compressed files (default: same as input)
+    #[arg(short, long)]
+    output_dir: Option<PathBuf>,
+
+    /// Resize mode: height, width, largest, smallest
+    #[arg(long, default_value = "height")]
+    resize_mode: ImageResizeMode,
+
+    /// Number of parallel threads (default: number of CPU cores)
+    #[arg(short, long)]
+    threads: Option<usize>,
+
+    /// Preview what would be processed without writing any files
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Rotate landscape images 90 degrees instead of splitting (cannot use with --split-landscape)
+    #[arg(long, conflicts_with = "split_landscape")]
+    rotate_landscape: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageResizeMode {
+    Height,
+    Width,
+    Largest,
+    Smallest,
+}
+
+impl std::str::FromStr for ImageResizeMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "height" => Ok(ImageResizeMode::Height),
+            "width" => Ok(ImageResizeMode::Width),
+            "largest" => Ok(ImageResizeMode::Largest),
+            "smallest" => Ok(ImageResizeMode::Smallest),
+            _ => Err(format!("Invalid resize mode: {}. Supported: height, width, largest, smallest", s)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -85,6 +153,14 @@ fn main() -> Result<()> {
 
     if args.quality < 1 || args.quality > 100 {
         anyhow::bail!("Quality must be between 1 and 100");
+    }
+
+    // Configure rayon thread pool
+    if let Some(n) = args.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()
+            .expect("Failed to set global thread pool");
     }
 
     let input_path = args.input.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -123,9 +199,18 @@ fn main() -> Result<()> {
         println!("Mode: Format conversion (no image compression)");
     } else {
         println!(
-            "Settings: Quality={}, Target Height={}px",
-            args.quality, args.target_height
+            "Settings: Quality={}, Target Height={}px, Format={}, Resize={:?}",
+            args.quality, args.target_height, format!("{:?}", args.format).to_lowercase(), args.resize_mode
         );
+    }
+    if args.split_landscape {
+        println!("Extra: Splitting landscape images into two pages");
+    }
+    if args.rotate_landscape {
+        println!("Extra: Rotating landscape images 90°");
+    }
+    if args.dry_run {
+        println!("Mode: DRY RUN — no files will be written");
     }
     println!("-----------------------------------------------------");
 
@@ -298,13 +383,34 @@ fn process_comic_file(
     let stats = process_images(&image_files, args, progress).with_context(|| "process_images failed")?;
     progress.set_position(80);
 
+    // Dry run: skip all file writes, just report stats
+    if args.dry_run {
+        let output_path = if let Some(ref output_dir) = args.output_dir {
+            let stem = comic_file.path.file_stem().unwrap().to_string_lossy();
+            output_dir.join(format!("{}.cbr", stem))
+        } else {
+            generate_output_path(&comic_file.path, args.quality, false, &args.output_dir)
+        };
+        progress.set_position(100);
+        return Ok(ProcessingStats {
+            original_size,
+            compressed_size: 0,
+            images_processed: stats.0,
+            images_skipped: stats.1,
+            compression_skipped: false,
+            output_path: Some(output_path),
+            error_message: None,
+            status_message: Some("DRY RUN".to_string()),
+        });
+    }
+
     // Always create compressed file with temporary name first to avoid overwriting original
     let temp_output_path = if args.rename_original {
         let parent = comic_file.path.parent().unwrap_or_else(|| Path::new("."));
         let stem = comic_file.path.file_stem().unwrap().to_string_lossy();
         parent.join(format!("{}_temp_compressed.cbr", stem))
     } else {
-        generate_output_path(&comic_file.path, args.quality, false)
+        generate_output_path(&comic_file.path, args.quality, false, &args.output_dir)
     };
 
     create_cbr_archive(temp_dir.path(), &temp_output_path, progress).with_context(|| "create_cbr_archive failed")?;
@@ -1139,6 +1245,14 @@ fn extract_icc_profile_to(
 }
 
 
+fn output_extension(format: OutputFormat) -> &'static str {
+    match format {
+        OutputFormat::Webp => "webp",
+        OutputFormat::Png => "png",
+        OutputFormat::Jpeg => "jpg",
+    }
+}
+
 fn find_image_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut image_files = Vec::new();
 
@@ -1216,6 +1330,69 @@ fn process_images(
     Ok((processed, skipped))
 }
 
+fn encode_image(img: &image::DynamicImage, format: OutputFormat, quality: u8) -> Result<Vec<u8>> {
+    match format {
+        OutputFormat::Webp => {
+            let rgb_img = img.to_rgb8();
+            let (width, height) = rgb_img.dimensions();
+            let encoder = webp::Encoder::from_rgb(&rgb_img, width, height);
+            Ok(encoder.encode(quality as f32).to_vec())
+        }
+        OutputFormat::Png => {
+            let mut buf = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut buf, img.width(), img.height());
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header()
+                    .map_err(|e| anyhow::anyhow!("PNG encoding failed: {:?}", e))?;
+                writer.write_image_data(img.to_rgb8().as_raw())
+                    .map_err(|e| anyhow::anyhow!("PNG encoding failed: {:?}", e))?;
+            }
+            Ok(buf)
+        }
+        OutputFormat::Jpeg => {
+            let rgb = img.to_rgb8();
+            let mut buf = Vec::new();
+            let q = quality.max(1).min(100);
+            let encoder = jpeg_encoder::Encoder::new(&mut buf, q as u8);
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width() as u16,
+                    rgb.height() as u16,
+                    jpeg_encoder::ColorType::Rgb,
+                )
+                .map_err(|e| anyhow::anyhow!("JPEG encoding failed: {:?}", e))?;
+            Ok(buf)
+        }
+    }
+}
+
+fn resize_for_image(img: &image::DynamicImage, args: &Args, _max_width: Option<u32>) -> (u32, u32) {
+    let (width, height) = img.dimensions();
+    match args.resize_mode {
+        ImageResizeMode::Height => {
+            let new_height = args.target_height;
+            let new_width = (new_height as f32 * (width as f32 / height as f32)) as u32;
+            (new_width, new_height)
+        }
+        ImageResizeMode::Width => {
+            let new_width = args.max_dimension;
+            let new_height = (new_width as f32 * (height as f32 / width as f32)) as u32;
+            (new_width, new_height)
+        }
+        ImageResizeMode::Largest => {
+            let scale = (args.target_height as f32 / height as f32).min(args.max_dimension as f32 / width as f32);
+            ((width as f32 * scale) as u32, (height as f32 * scale) as u32)
+        }
+        ImageResizeMode::Smallest => {
+            let scale = (args.target_height as f32 / height as f32).max(args.max_dimension as f32 / width as f32);
+            ((width as f32 * scale) as u32, (height as f32 * scale) as u32)
+        }
+    }
+}
+
 fn process_single_image(image_path: &Path, args: &Args) -> Result<()> {
     // Skip compression: keep image as-is
     if args.skip_compression {
@@ -1236,7 +1413,6 @@ fn process_single_image(image_path: &Path, args: &Args) -> Result<()> {
         let (rgb_data, width, height) = match pixels.data {
             jpeg2k::ImagePixelData::Rgb8(data) => (data, pixels.width, pixels.height),
             jpeg2k::ImagePixelData::Rgba8(data) => {
-                // Convert RGBA to RGB (strip alpha)
                 let mut rgb = Vec::with_capacity(pixels.width as usize * pixels.height as usize * 3);
                 for i in (0..data.len()).step_by(4) {
                     if i + 2 < data.len() {
@@ -1248,25 +1424,25 @@ fn process_single_image(image_path: &Path, args: &Args) -> Result<()> {
                 (rgb, pixels.width, pixels.height)
             }
             jpeg2k::ImagePixelData::L8(data) => {
-                // Grayscale: keep as-is (no color profile needed)
                 let img = image::DynamicImage::ImageLuma8(
                     image::GrayImage::from_raw(pixels.width, pixels.height, data.clone())
                         .ok_or_else(|| anyhow::anyhow!("Failed to create grayscale image from JPEG 2000 data"))?
                 );
-                let webp_path = image_path.with_extension("webp");
-                let webp_bytes = encode_webp(&img, args.quality)?;
-                if webp_bytes.len() < fs::metadata(image_path)?.len() as usize {
-                    fs::write(&webp_path, webp_bytes)?;
+                let output_ext = output_extension(args.format);
+                let output_path = image_path.with_extension(output_ext);
+                let encoded = encode_image(&img, args.format, args.quality)?;
+                if encoded.len() < fs::metadata(image_path)?.len() as usize {
+                    fs::write(&output_path, encoded)?;
                     fs::remove_file(image_path)?;
                 }
                 return Ok(());
             }
             _ => {
-                return Ok(()); // Unsupported format, keep as-is
+                return Ok(());
             }
         };
 
-        // Try to apply ICC profile for color management
+        // Apply ICC profile for color management
         let icc_path = image_path.with_extension("icc");
         let rgb_data = if icc_path.exists() {
             let icc_data = fs::read(&icc_path)
@@ -1295,7 +1471,6 @@ fn process_single_image(image_path: &Path, args: &Args) -> Result<()> {
             }
             transformed
         } else {
-            // No ICC profile: assume sRGB (standard assumption for WebP)
             rgb_data
         };
 
@@ -1307,50 +1482,59 @@ fn process_single_image(image_path: &Path, args: &Args) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("Failed to create RGB image from transformed JPEG 2000 data"))?,
         );
 
-        let webp_path = image_path.with_extension("webp");
-        let webp_bytes = encode_webp(&img, args.quality)?;
+        let output_ext = output_extension(args.format);
+        let output_path = image_path.with_extension(output_ext);
+        let encoded = encode_image(&img, args.format, args.quality)?;
 
-        // Always produce WebP for JP2 files (ICC color management takes priority over size)
-        fs::write(&webp_path, webp_bytes)?;
+        // For JP2, always produce output (ICC color management takes priority over size)
+        fs::write(&output_path, encoded)?;
         fs::remove_file(image_path)?;
-        return Ok(()); // Converted to WebP (counts as processed)
+        return Ok(());
     }
 
     let img = ImageReader::open(image_path)?.decode()?;
+    let original_size = fs::metadata(image_path)?.len();
 
-    let (width, height) = (img.width(), img.height());
-    let aspect_ratio = width as f32 / height as f32;
+    let (width, height) = img.dimensions();
 
-    let new_height = args.target_height;
-    let new_width = if aspect_ratio > 1.3 {
-        (new_height as f32 * aspect_ratio) as u32
+    // Handle rotate-landscape or split-landscape
+    let (main_img, second_img) = if args.rotate_landscape && width as f32 / height as f32 > 1.5 {
+        (img.rotate90(), None)
+    } else if args.split_landscape && width as f32 / height as f32 > 1.5 {
+        let half_width = width / 2;
+        let left: image::DynamicImage = img.crop_imm(0, 0, half_width, height).into();
+        let right: image::DynamicImage = img.crop_imm(half_width, 0, width - half_width, height).into();
+        (left, Some(right))
     } else {
-        (new_height as f32 * aspect_ratio) as u32
+        (img, None)
     };
 
-    let resized = img.resize(new_width, new_height, image::imageops::FilterType::Lanczos3);
+    // Resize and encode the main image
+    let (new_width, new_height) = resize_for_image(&main_img, args, None);
+    let resized = main_img.resize(new_width, new_height, image::imageops::FilterType::Lanczos3);
+    let output_ext = output_extension(args.format);
+    let output_path = image_path.with_extension(&output_ext);
+    let encoded = encode_image(&resized, args.format, args.quality)?;
 
-    let webp_path = image_path.with_extension("webp");
-
-    let webp_bytes = encode_webp(&resized, args.quality)?;
-
-    if webp_bytes.len() < fs::metadata(image_path)?.len() as usize {
-        fs::write(&webp_path, webp_bytes)?;
+    if encoded.len() < original_size as usize {
+        fs::write(&output_path, encoded)?;
         fs::remove_file(image_path)?;
-        Ok(())
     } else {
-        Err(anyhow::anyhow!("WebP compression didn't reduce file size"))
+        return Err(anyhow::anyhow!("{} compression didn't reduce file size", format!("{:?}", args.format).to_uppercase()));
     }
-}
 
-fn encode_webp(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    let rgb_img = img.to_rgb8();
-    let (width, height) = rgb_img.dimensions();
+    // Handle second image from landscape split
+    if let Some(second) = second_img {
+        let (sw, sh) = resize_for_image(&second, args, None);
+        let resized = second.resize(sw, sh, image::imageops::FilterType::Lanczos3);
+        let encoded = encode_image(&resized, args.format, args.quality)?;
+        let second_ext = format!("s2_{}", output_ext);
+        let second_path = image_path.with_extension(&second_ext);
+        // For the second page, we accept any positive-size output
+        let _ = fs::write(&second_path, encoded);
+    }
 
-    let encoder = webp::Encoder::from_rgb(&rgb_img, width, height);
-    let encoded = encoder.encode(quality as f32);
-
-    Ok(encoded.to_vec())
+    Ok(())
 }
 
 fn create_cbr_archive(temp_dir: &Path, output_path: &Path, _progress: &ProgressBar) -> Result<()> {
@@ -1373,21 +1557,25 @@ fn create_cbr_archive(temp_dir: &Path, output_path: &Path, _progress: &ProgressB
     Ok(())
 }
 
-fn generate_output_path(input_path: &Path, quality: u8, rename_original: bool) -> PathBuf {
-    let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
+fn generate_output_path(input_path: &Path, quality: u8, rename_original: bool, output_dir: &Option<PathBuf>) -> PathBuf {
     let stem = input_path.file_stem().unwrap().to_string_lossy();
-    
+    let parent: &Path = output_dir.as_ref().map(|p| p.as_path()).unwrap_or_else(|| input_path.parent().unwrap_or(Path::new(".")));
+
     if rename_original {
         // When renaming original, compressed file gets the original name (but as .cbr)
         parent.join(format!("{}.cbr", stem))
     } else {
         // Traditional naming with suffix
-        parent.join(format!("{} optimized_webp_q{}.cbr", stem, quality))
+        parent.join(format!("{} compressed_q{}.cbr", stem, quality))
     }
 }
 
 fn print_summary(stats: &HashMap<PathBuf, ProcessingStats>) {
+    let is_dry_run = stats.values().all(|s| s.compressed_size == 0 && s.images_processed + s.images_skipped > 0);
     println!("\n📊 Processing Summary:");
+    if is_dry_run {
+        println!("  (DRY RUN — no files were written)");
+    }
     println!("=====================================================");
 
     let mut total_original = 0u64;
@@ -1436,12 +1624,19 @@ fn print_summary(stats: &HashMap<PathBuf, ProcessingStats>) {
                 .as_ref()
                 .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            println!("  ⏭️  {} — {} ({:.1} MB → {:.1} MB, {} processed, {} skipped)",
-                name, status,
-                stat.original_size as f64 / 1_048_576.0,
-                stat.compressed_size as f64 / 1_048_576.0,
-                stat.images_processed, stat.images_skipped);
-            println!("     → {}", output_name);
+            if status.contains("DRY RUN") {
+                println!("  ⏭️  {} — {} ({} processed, {} skipped)",
+                    name, status,
+                    stat.images_processed, stat.images_skipped);
+                println!("     → {}", output_name);
+            } else {
+                println!("  ⏭️  {} — {} ({:.1} MB → {:.1} MB, {} processed, {} skipped)",
+                    name, status,
+                    stat.original_size as f64 / 1_048_576.0,
+                    stat.compressed_size as f64 / 1_048_576.0,
+                    stat.images_processed, stat.images_skipped);
+                println!("     → {}", output_name);
+            }
             files_format_converted += 1;
             total_original += stat.original_size;
             total_compressed += stat.compressed_size;
