@@ -16,7 +16,9 @@ cargo check               # Fast compile check without building
 
 ### Testing
 ```bash
-cargo test                # Run tests (no tests currently exist)
+cargo test                # Run tests
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 ```
 
 ### Running
@@ -32,35 +34,16 @@ cargo doc --open          # Generate and open documentation
 
 ## Architecture Overview
 
-This is a single-file Rust application (`src/main.rs`) structured as follows:
+A library crate with a thin CLI on top.
 
-### Core Components
-
-1. **File Detection & Processing Pipeline**
-   - `detect_comic_file()` - Identifies CBR/CBZ/PDF files
-   - `find_comic_files()` - Recursively finds comic files in directories
-   - `process_comic_file()` - Main processing orchestrator
-
-2. **Archive Extraction**
-   - `extract_zip_archive()` - Handles CBZ files and CBR files that are actually ZIP
-   - `extract_rar_archive()` - Handles true RAR-based CBR files using unrar crate
-   - `extract_pdf_archive()` - Extracts embedded images from PDF files using lopdf
-
-3. **PDF Image Extraction** (Complex subsystem)
-   - `extract_images_from_page()` - Traverses PDF page resources to find images
-   - `extract_image_from_stream()` - Handles different PDF image formats (JPEG, PNG, raw)
-   - `extract_flate_decoded_image()` - Decompresses FlateDecode images
-   - `extract_raw_image()` - Processes uncompressed image data
-   - Supports RGB, Grayscale, and CMYK color spaces
-
-4. **Image Processing**
-   - `process_images()` - Parallel processing coordinator using rayon
-   - `process_single_image()` - Individual image resizing and WebP conversion
-   - `encode_webp()` - WebP encoding with quality settings
-
-5. **Output Generation**
-   - `create_cbr_archive()` - Creates ZIP-based CBR files (universal compatibility)
-   - `generate_output_path()` - Handles naming conventions and --rename-original logic
+- `src/lib.rs` - public API: `compress(path, &Options, progress, &cancel) -> Result<Report>`
+- `src/compress.rs` - orchestration, `.cbr` (ZIP) creation, temp-file-then-rename replacement
+- `src/options.rs`, `src/error.rs` - options and the `thiserror` error type
+- `src/discover.rs` - file type detection, folder and glob search
+- `src/extract/` - ZIP and RAR in `mod.rs`; `pdf.rs`, `epub.rs` (cargo features)
+- `src/images.rs` - parallel resize and encode
+- `src/main.rs` - clap, indicatif, summary output; the only user of `anyhow` and `println!`
+- `tests/compress.rs` - integration tests
 
 ### Key Dependencies
 
@@ -68,15 +51,15 @@ This is a single-file Rust application (`src/main.rs`) structured as follows:
 - **image** - Image loading, resizing (Lanczos3), and format conversion
 - **webp** - WebP encoding with configurable quality
 - **zip** - CBZ extraction and CBR creation
-- **unrar** - RAR archive extraction for true CBR files
+- **rars** - Pure-Rust RAR extraction for true CBR files (UnRAR is avoided: its licence, and C++ code)
 - **lopdf** - PDF parsing and embedded image extraction
 - **glob** - Pattern matching for file selection
 - **walkdir** - Recursive directory traversal for finding comic files
 - **indicatif** - Progress bars with Docker-style multi-file display
 - **clap** - Command-line argument parsing (derive API)
 - **tempfile** - Secure temporary directory management
-- **anyhow** - Error handling with context chaining
-- **crossbeam-channel** - Multi-producer multi-consumer channels for parallel processing
+- **thiserror** - Library errors
+- **anyhow** - Error handling in the CLI
 
 ### Processing Flow
 
@@ -91,7 +74,7 @@ This is a single-file Rust application (`src/main.rs`) structured as follows:
 
 - **Smart Compression**: Only applies WebP if it reduces file size
 - **Intelligent File Preservation**: Skips compression when savings are below threshold (preserves RAR compression benefits)
-- **Glob Pattern Support**: Select files using patterns like "ABC*.cbr" via `find_comic_files_by_glob()`
+- **Glob Pattern Support**: Select files using patterns like "ABC*.cbr" via `glob_comic_files()`
 - **Robust Error Handling**: Continues processing even with corrupt images, logging warnings
 - **Aspect Ratio Handling**: Detects two-page spreads (aspect ratio > 1.3)
 - **Multi-format PDF Support**: Handles JPEG, PNG, CMYK, and raw image data

@@ -171,6 +171,36 @@ When using `--rename-original`, the compressed file takes the original name:
 - `MyComic.cbr` → `MyComic_original.cbr` (backup) + `MyComic.cbr` (compressed)
 - `MyComic.pdf` → `MyComic_original.pdf` (backup) + `MyComic.cbr` (compressed)
 
+## Library
+
+The same functionality is available as a crate:
+
+```rust
+use compress_comics::{compress, Options, OutputMode, Progress};
+use std::sync::atomic::AtomicBool;
+
+let options = Options {
+    quality: 85,
+    output: OutputMode::Overwrite { backup: true },
+    ..Options::default()
+};
+let cancel = AtomicBool::new(false); // set from another thread to stop
+let report = compress("book.cbz", &options, |event| {
+    if let Progress::Percent(p) = event {
+        eprintln!("{p}%");
+    }
+}, &cancel)?;
+```
+
+By default a copy is written as `<stem> optimized_webp_q<N>.cbr`; the CLI keeps
+`<stem> compressed_q<N>.cbr`. PDF, EPUB and JPEG 2000 support are the default
+cargo features `pdf`, `epub` and `jpeg2k`. Library users can leave out the
+command line dependencies:
+
+```toml
+compress_comics = { version = "1.2", default-features = false, features = ["pdf"] }
+```
+
 ## Performance Features
 
 ### Parallel Processing
