@@ -1,6 +1,6 @@
 [package]
 name = "compress_comics"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 authors = ["Erik Vullings <erik.vullings@gmail.com>"]
 description = "High-performance comic book compression tool with WebP conversion supporting CBR, CBZ, PDF, and EPUB formats"
@@ -21,7 +21,11 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 webp = "0.3.1"
 jpeg2k = { version = "0.10.1", optional = true }
-zip = "9.2.2"
+zip = { version = "9.2.2", default-features = false, features = [
+    "deflate",
+    "deflate64",
+    "time",
+] }
 rars = { version = "0.12.4", default-features = false, features = ["parallel"] }
 walkdir = "2.5.0"
 clap = { version = "4.6.1", features = ["derive"], optional = true }
